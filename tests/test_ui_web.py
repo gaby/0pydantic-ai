@@ -31,7 +31,7 @@ from pydantic_ai.tools import DeferredToolRequests
 
 from ._inline_snapshot import snapshot
 from ._timeouts import READINESS_WAIT_TIMEOUT
-from .conftest import try_import
+from .conftest import IsStr, try_import
 
 with try_import() as starlette_import_successful:
     import httpx2
@@ -542,6 +542,49 @@ async def test_post_chat_endpoint():
         )
 
         assert response.status_code == 200
+
+
+def _chat_message_metadata(app: Starlette) -> dict[str, Any]:
+    """The `messageMetadata` the chat endpoint streams for one message."""
+    with TestClient(app, base_url=LOCAL_BASE_URL) as client:
+        response = client.post(
+            '/api/chat',
+            json={
+                'trigger': 'submit-message',
+                'id': 'test-id',
+                'messages': [{'id': 'msg-1', 'role': 'user', 'parts': [{'type': 'text', 'text': 'Hello'}]}],
+                'builtinTools': [],
+            },
+        )
+        assert response.status_code == 200
+
+    chunks = [
+        json.loads(line.removeprefix('data: ')) for line in response.text.splitlines() if line.startswith('data: {')
+    ]
+    [metadata] = [chunk['messageMetadata'] for chunk in chunks if chunk['type'] == 'message-metadata']
+    return metadata
+
+
+async def test_post_chat_reports_token_usage():
+    """By default the chat endpoint reports each run's token usage in the message metadata, for the chat UI to show.
+
+    Not a VCR test: this asserts the server→client SSE stream, which has no provider API to record. `TestModel`
+    reports a deterministic estimate of its usage.
+    """
+    metadata = _chat_message_metadata(Agent(TestModel(custom_output_text='Hello from test!')).to_web())
+
+    assert list(metadata['pydantic_ai']['run_usage'].values()) == snapshot(
+        [{'input_tokens': 51, 'output_tokens': 3, 'total_tokens': 54, 'requests': 1}]
+    )
+
+
+async def test_post_chat_keeps_token_usage_on_the_server_when_asked():
+    """`to_web(include_usage=False)` sends no usage, for an app whose users shouldn't see how much context a run sent."""
+    metadata = _chat_message_metadata(
+        Agent(TestModel(custom_output_text='Hello from test!')).to_web(include_usage=False)
+    )
+
+    assert metadata == snapshot({'pydantic_ai': {'timestamp': IsStr()}})
 
 
 def _parse_sse_chunk_types(body: str) -> list[str]:
